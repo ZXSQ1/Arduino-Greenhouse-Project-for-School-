@@ -27,20 +27,21 @@ const float temp_plantLowerBoundC = 20.0;
 const float temp_plantUpperBoundC = 30.0;
 
 // PH VARIABLES & CONSTANTS
-const unsigned long ph_testDuration = 30 * 1000;
-const float ph_calibrationConstant = 21.34 + 0.28;
+const unsigned long ph_testDuration = 7 * 1000;
+const float ph_calibrationConstant = 21.34;
 
-unsigned long ph_lastTest = millis();
+unsigned long ph_lastTest = 0;
 float ph_lastValue = 0.0;
 float ph_currValue = 0.0;
 bool ph_accurate = false;
 
-// HUMIDITY VARIABLES & CONSTANTS
-const unsigned long dht_testDuration = 3000;
-int dht_lastTest = millis();
+// HUMIDITY/TEMPERATURE VARIABLES & CONSTANTS
+const unsigned long dht_testDuration = 7 * 1000;
+int dht_lastTest = 0;
 float dht_lastValue = 0.0;
 float dht_currValue = 0.0;
 bool dht_accurate = false;
+float temperature_currValue = 0.0;
 
 DHT dhtObj(DHT_PIN, DHT_TYPE);
 
@@ -50,15 +51,17 @@ const int servo_onAngle = 90;
 const int servo_offAngle = 0;
 
 // MOISTURE VARIABLES & CONSTANTS
-const unsigned long moisture_testDuration = 3000;
-unsigned long moisture_lastTest = millis();
+const unsigned long moisture_testDuration = 20 * 1000;
+unsigned long moisture_lastTest = 0;
+unsigned long moisture_dryValue = 834;
+unsigned long moisture_wetValue = 248;
 float moisture_lastValue = 0.0;
 float moisture_currValue = 0.0;
 bool moisture_accurate = false;
 
 // PRINT INTERVALS
-const unsigned long printDuration = 500;
-unsigned long lastPrint = millis();
+const unsigned long printDuration = 2000;
+unsigned long lastPrint = 0;
 
 // STATES
 bool waterPumpOn = false;
@@ -68,13 +71,12 @@ bool fanOn = false;
 bool servoOn = false;
 
 // TIME CALCULATION
-const float pumpRiseTime = 0;
-const float pumpFlowRateLS = 0.055;
+const float pumpRiseTime = 0.065371;
+const float pumpFlowRateLS = (0.119262 - 0.082566) / (6.229 - 4.991);
 
 // ph
-const float soilDepthCM = 7.8;
-const float emptyPhPartVolumeM3 = (9 * 0.01) * (7 * 0.01) * (6 * 0.01); // approximate
-const float soilVolumeM3 = (28 * 0.01) * (19 * 0.01) * (soilDepthCM * 0.01) - emptyPhPartVolumeM3;
+const float soilDepthCM = 3.8;
+const float soilVolumeM3 = (28 * 0.01) * (19 * 0.01) * (soilDepthCM * 0.01);
 const float soilVolumeL = soilVolumeM3 * 1000;
 const float bufferingConstant = 0.04; // theoretical approximate
 const float acidMolarMass = 192.1;
@@ -85,10 +87,10 @@ const float acidMolarity = 0.05;
 const float baseMolarity = 0.05;
 
 // humidity
-const float humidityOut = 0;
-const float fanFlowRateCFM = 10;
+const float humidityOut = 29;
+const float fanFlowRateCFM = 11.054;
 const float fanFlowRateM3S = fanFlowRateCFM * 0.000472;
-const float containerVolumeM3 = (28 * 0.01) * (19 * 0.01) * ((19 - soilDepthCM) * 0.01); // approximate
+const float containerVolumeM3 = (28 * 0.01) * (19 * 0.01) * ((19 - soilDepthCM) * 0.01) * 1.5; // approximate; *1.3 for ceiling
 const float ventilationEfficiency = 0.6;
 
 void setup() {
@@ -158,46 +160,32 @@ struct Toggle { // a structure to turn pins ON then OFF
   int pin;
   unsigned long interval;
   unsigned long startTime;
-  bool done;
 };
 
-Toggle toggles[20];
-int toggleIdx = 0;
+Toggle currToggle;
+bool isToggle;
 
-// add a toggle
-void addToggle(int pin, unsigned long interval) {
-  if (toggleIdx + 1 >= sizeof(toggles)) {
-    return;
-  }
-
-  toggles[toggleIdx++] = {pin, interval, 0, false};
+void setToggle(int pin, unsigned long interval) {
+  if (isToggle) return;
+  currToggle = {pin, interval, 0};
+  isToggle = true;
 }
 
-// executes the toggles
-void execToggles() {
+void execToggle() {
+  if (!isToggle) return;
+
   unsigned long now = millis();
-  bool allDone = true;
 
-  for (int i = 0; i <= toggleIdx; i++) {
-    if (toggles[i].pin == 0) continue;
-
-    if (toggles[i].done) continue;
-    else allDone = false;
-
-    if (toggles[i].startTime == 0) {
-      toggles[i].startTime = now;
-      on(toggles[i].pin);
-
-      Serial.print("Period (ms): ");
-      Serial.println(toggles[i].interval);
-    } else if (now - toggles[i].startTime >= toggles[i].interval) {
-      toggles[i].done = true;
-      off(toggles[i].pin);
-    }
-  }
-
-  if (allDone) {
-    toggleIdx = 0;
+  if (currToggle.startTime == 0) {
+    currToggle.startTime = now;
+    on(currToggle.pin);
+    
+    Serial.print("Running for (ms): ");
+    Serial.println(currToggle.interval);
+  } else if (now - currToggle.startTime >= currToggle.interval) {
+    off(currToggle.pin);
+    isToggle = false;
+    currToggle = {0, 0, 0}; 
   }
 }
 
@@ -205,19 +193,20 @@ void execToggles() {
 void ph() {
   unsigned long now = millis();
   int reading = analogRead(PH_PIN);
-  float readingVoltage = (float) reading * refVoltage / 1024.0;
+  float readingVoltage = (float) reading * refVoltage / 1023.0;
 
-  if (now - ph_lastTest > ph_testDuration) {
+  if (now - ph_lastTest > ph_testDuration || ph_lastTest == 0) {
     ph_lastTest = now;
     ph_lastValue = ph_currValue;
     ph_currValue = -5.7 * readingVoltage + ph_calibrationConstant;
+    ph_currValue += 0.003 * (temperature_currValue - 25.0);
 
     if (fabs(ph_currValue - ph_lastValue) <= 0.01) {
       ph_accurate = true;
     }
   }
   
-  if (ph_accurate) {
+  if (ph_accurate && moisture_currValue > moisture_plantLowerBound) {
     ph_accurate = false;
 
     if (ph_currValue > ph_plantUpperBound && !acidPumpOn) {
@@ -226,34 +215,24 @@ void ph() {
       float volume = (mass / acidMolarMass) / acidMolarity;
       float time = pumpRiseTime + volume / pumpFlowRateLS;
 
-      addToggle(ACID_PUMP, (unsigned long) round(time * 1000));
+      setToggle(ACID_PUMP, (unsigned long) round(time * 1000));
     } else if (ph_currValue < ph_plantLowerBound && !basePumpOn) {
       float mass = fabs((ph_plantUpperBound + ph_plantLowerBound) / 2 - ph_currValue) *
         bufferingConstant * soilVolumeL * baseConstant / 2; // safe factor (/ 2)
       float volume = (mass / baseMolarMass) / baseMolarity;
       float time = pumpRiseTime + volume / pumpFlowRateLS;
 
-      addToggle(BASE_PUMP, (unsigned long) round(time * 1000));
+      setToggle(BASE_PUMP, (unsigned long) round(time * 1000));
     }
   }
-}
-
-// finds the absolute humidity ideal to the plant
-float getDesiredHumidity() {
-  float temp = dht.readTemperature();
-  float idealHumidity = (dht_plantUpperBound + dht_plantLowerBound) / 2;
-
-  if (temp < temp_plantLowerBoundC) temp = temp_plantLowerBoundC;
-  else if (temp > temp_plantUpperBoundC) temp = temp_plantUpperBoundC;
-
-  return temp * idealHumidity;
 }
 
 // manage the humidity sensor
 void dht() {
   unsigned long now = millis();
 
-  if (now - dht_lastTest >= dht_testDuration) {
+  if (now - dht_lastTest >= dht_testDuration || dht_lastTest == 0) {
+    temperature_currValue = dhtObj.readTemperature();
     dht_lastTest = now; 
     dht_lastValue = dht_currValue;
     dht_currValue = dhtObj.readHumidity(); 
@@ -266,15 +245,11 @@ void dht() {
   if (dht_accurate && dht_currValue > dht_plantUpperBound && !(fanOn || servoOn)) {
     dht_accurate = false;
 
-    float timeDelta = (dht_currValue - humidityOut) / (getDesiredHumidity() - humidityOut);
-    float time = containerVolumeM3 / (fanFlowRateM3S * ventilationEfficiency) * log(timeDelta) * 1.5; // safe factor (1.5)
+    float target = (dht_plantUpperBound + dht_plantLowerBound) / 2.0;
+    float timeDelta = (dht_currValue - humidityOut) / (target - humidityOut);
+    float time = containerVolumeM3 / (fanFlowRateM3S * ventilationEfficiency) * log(timeDelta) * 1.5;
 
-    Serial.println(timeDelta);
-    Serial.println(containerVolumeM3);
-    Serial.println(fanFlowRateM3S * ventilationEfficiency);
-
-    addToggle(FAN_PIN, (unsigned long) round(time * 1000));
-    addToggle(SERVO_PIN, (unsigned long) round(time * 1000));
+    setToggle(FAN_PIN, (unsigned long) round(time * 1000));
   }
 }
 
@@ -282,10 +257,12 @@ void dht() {
 void moisture() {
   unsigned long now = millis();
 
-  if (now - moisture_lastTest >= moisture_testDuration) {
+  if (now - moisture_lastTest >= moisture_testDuration || moisture_lastValue == 0) {
     moisture_lastTest = now;
     moisture_lastValue = moisture_currValue;
-    moisture_currValue = (float) analogRead(MOISTURE_PIN) * 100.0 / 1023.0;
+    moisture_currValue = 100 - map(analogRead(MOISTURE_PIN),
+        moisture_wetValue, moisture_dryValue, 0, 100);
+    moisture_currValue = constrain(moisture_currValue, 0, 100);
 
     if (fabs(moisture_currValue - moisture_lastValue) <= 0.01) {
       moisture_accurate = true;
@@ -298,7 +275,7 @@ void moisture() {
     float volume = (moisture_plantUpperBound - moisture_currValue) * 0.01 * soilVolumeL;
     float time = pumpRiseTime + volume / pumpFlowRateLS;
 
-    addToggle(WATER_PUMP, (unsigned long) round(time * 1000));
+    setToggle(WATER_PUMP, (unsigned long) round(time * 1000));
   }
 }
 
@@ -334,20 +311,24 @@ void setSensors() {
 
 void loop() {
   setSensors();
-  ph();
-  dht();
-  moisture();
 
-  unsigned long now = millis();
+  if (!(fanOn || waterPumpOn || acidPumpOn || basePumpOn)) {
+    ph();
+    dht();
+    moisture();
 
-  if (now - lastPrint >= printDuration) {
-    lastPrint = now;
+    unsigned long now = millis();
+
+    if (now - lastPrint >= printDuration) {
+      lastPrint = now;
   
-    Serial.print("pH: "); Serial.print(ph_currValue); Serial.print("\t");
-    Serial.print("Humidity: "); Serial.print(dht_currValue); Serial.print("\t");
-    Serial.print("Moisture: "); Serial.print(moisture_currValue); Serial.print("\t");
-    Serial.println();
+      Serial.print("pH: "); Serial.print(ph_currValue); Serial.print(" | ");
+      Serial.print("Humidity: "); Serial.print((int) dht_currValue); Serial.print("% | ");
+      Serial.print("Moisture: "); Serial.print((int) moisture_currValue); Serial.print("% | ");
+      Serial.print("Temperature: "); Serial.print((int) temperature_currValue); Serial.print("C");
+      Serial.println();
+    }
   }
-
-  execToggles(); 
+    
+  execToggle(); 
 }
